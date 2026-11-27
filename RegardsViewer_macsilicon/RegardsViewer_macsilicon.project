@@ -232,7 +232,6 @@
         <Library Value="plutovg"/>
         <Library Value="lunasvg"/>
         <Library Value="lzma"/>
-        <Library Value="openal"/>
         <Library Value="fmt"/>
         <Library Value="z"/>
         <Library Value="bz2"/>

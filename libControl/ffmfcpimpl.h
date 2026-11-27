@@ -3,6 +3,7 @@
 #include <header.h>
 #include <miniaudio.h>
 #include "VideoControlInterface.h"
+#include <condition_variable>
 
 extern "C"
 {
