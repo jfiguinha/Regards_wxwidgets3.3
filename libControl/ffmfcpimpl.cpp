@@ -1,7 +1,13 @@
 // ReSharper disable All
+// L'implémentation miniaudio doit être compilée dans une seule unité de traduction.
+
+
 #include <header.h>
-#include <new>
 #include "ffmfcpimpl.h"
+
+#define MINIAUDIO_IMPLEMENTATION
+#include <miniaudio.h>
+
 #include <WindowMain.h>
 #include "DataAVFrame.h"
 #include <ConvertUtility.h>
@@ -326,7 +332,7 @@ void CFFmfcPimpl::do_exit(VideoState* is)
 		av_log(nullptr, AV_LOG_QUIET, "%s", "");
 
 		// CORRECTION : L'appel SDL_CloseAudioDevice a été retiré. 
-		// Le périphérique et le contexte OpenAL sont déjà correctement libérés dans stream_close().
+		// Le périphérique miniaudio est libéré dans stream_component_close().
 	}
 }
 
@@ -1450,7 +1456,7 @@ int  CFFmfcPimpl::audio_decode_frame(VideoState* is)
 	do {
 #if defined(_WIN32)
 		while (frame_queue_nb_remaining(&is->sampq) == 0) {
-			if ((av_gettime_relative() - audio_callback_time) > 1000000LL * is->audio_hw_buf_size / is->audio_tgt.bytes_per_sec / 2)
+			if ((av_gettime_relative() - audio_callback_time.load(std::memory_order_acquire)) > 1000000LL * is->audio_hw_buf_size / is->audio_tgt.bytes_per_sec / 2)
 				return -1;
 			av_usleep(1000);
 		}
@@ -1548,64 +1554,74 @@ int  CFFmfcPimpl::audio_decode_frame(VideoState* is)
 }
 
 
-int CFFmfcPimpl::audio_open(void* opaque, AVChannelLayout* wanted_channel_layout, int wanted_sample_rate, AudioParams* audio_hw_params)
+int CFFmfcPimpl::audio_open(
+    void* opaque,
+    AVChannelLayout* wanted_channel_layout,
+    int wanted_sample_rate,
+    AudioParams* audio_hw_params)
 {
-	VideoState* is = (VideoState*)opaque;
+    auto* is = static_cast<VideoState*>(opaque);
+    if (!is || !wanted_channel_layout || !audio_hw_params || wanted_sample_rate <= 0)
+        return AVERROR(EINVAL);
 
-	// 1. Initialisation du périphérique OpenAL
-	is->al_device = alcOpenDevice(NULL); // Périphérique par défaut
-	if (!is->al_device) {
-		av_log(NULL, AV_LOG_ERROR, "OpenAL : Impossible d'ouvrir le périphérique par défaut.\n");
-		return -1;
-	}
+    // On conserve une sortie mono/stéréo pour ne pas modifier le comportement du lecteur.
+    audio_hw_params->fmt = AV_SAMPLE_FMT_S16;
+    audio_hw_params->freq = wanted_sample_rate;
 
-	is->al_context = alcCreateContext(is->al_device, NULL);
-	if (!is->al_context) {
-		alcCloseDevice(is->al_device);
-		return -1;
-	}
-	alcMakeContextCurrent(is->al_context);
+    av_channel_layout_uninit(&audio_hw_params->ch_layout);
+    av_channel_layout_default(
+        &audio_hw_params->ch_layout,
+        wanted_channel_layout->nb_channels <= 1 ? 1 : 2);
 
-	// 2. Génération de la source audio.
-	alGenSources(1, &is->al_source);
-	if (alGetError() != AL_NO_ERROR)
-	{
-		av_log(nullptr, AV_LOG_ERROR, "OpenAL : alGenSources() a échoué.\n");
-		return -1;
-	}
+    const int channels = audio_hw_params->ch_layout.nb_channels;
+    if (channels <= 0)
+        return AVERROR(EINVAL);
 
-	alGenBuffers(4, is->al_buffers);
-	if (alGetError() != AL_NO_ERROR)
-	{
-		av_log(nullptr, AV_LOG_ERROR, "OpenAL : alGenBuffers() a échoué.\n");
-		return -1;
-	}
+    audio_hw_params->frame_size = av_samples_get_buffer_size(
+        nullptr, channels, 1, audio_hw_params->fmt, 1);
+    audio_hw_params->bytes_per_sec = av_samples_get_buffer_size(
+        nullptr, channels, audio_hw_params->freq, audio_hw_params->fmt, 1);
 
-	// 3. Sortie PCM S16 interleavée.
-	// OpenAL ici est limité au mono/stéréo.
-	audio_hw_params->fmt = AV_SAMPLE_FMT_S16;
-	audio_hw_params->freq = wanted_sample_rate;
+    if (audio_hw_params->frame_size <= 0 || audio_hw_params->bytes_per_sec <= 0)
+        return AVERROR(EINVAL);
 
-	av_channel_layout_uninit(&audio_hw_params->ch_layout);
+    // Deux secondes de tampon : assez pour absorber les variations de décodage,
+    // sans introduire la latence excessive de plusieurs secondes de mise en file.
+    const size_t queueCapacity = static_cast<size_t>(audio_hw_params->bytes_per_sec) * 2;
+    if (!is->audio_pcm_queue.Initialize(queueCapacity, audio_hw_params->frame_size))
+    {
+        av_log(nullptr, AV_LOG_ERROR, "miniaudio : impossible d'allouer le tampon PCM.\n");
+        return AVERROR(ENOMEM);
+    }
 
-	if (wanted_channel_layout->nb_channels <= 1)
-		av_channel_layout_default(&audio_hw_params->ch_layout, 1);
-	else
-		av_channel_layout_default(&audio_hw_params->ch_layout, 2);
+    ma_device_config config = ma_device_config_init(ma_device_type_playback);
+    config.playback.format = ma_format_s16;
+    config.playback.channels = static_cast<ma_uint32>(channels);
+    config.sampleRate = static_cast<ma_uint32>(wanted_sample_rate);
+    config.periodSizeInFrames = 512;
+    config.performanceProfile = ma_performance_profile_low_latency;
+    config.dataCallback = &CFFmfcPimpl::audio_data_callback;
+    config.pUserData = is;
 
-	if (audio_hw_params->ch_layout.nb_channels <= 0)
-		return -1;
+    const ma_result result = ma_device_init(nullptr, &config, &is->audio_device);
+    if (result != MA_SUCCESS)
+    {
+        av_log(nullptr, AV_LOG_ERROR,
+            "miniaudio : impossible d'initialiser le périphérique audio (%s).\n",
+            ma_result_description(result));
+        is->audio_pcm_queue.buffer.clear();
+        is->audio_pcm_queue.bytesPerFrame = 0;
+        return AVERROR_EXTERNAL;
+    }
 
-	audio_hw_params->frame_size = av_samples_get_buffer_size(NULL, audio_hw_params->ch_layout.nb_channels, 1, audio_hw_params->fmt, 1);
-	audio_hw_params->bytes_per_sec = av_samples_get_buffer_size(NULL, audio_hw_params->ch_layout.nb_channels, audio_hw_params->freq, audio_hw_params->fmt, 1);
+    is->audio_device_initialized = true;
+    is->audio_output_clock.store(NAN, std::memory_order_relaxed);
+    is->audio_output_serial.store(-1, std::memory_order_relaxed);
 
-	if (audio_hw_params->bytes_per_sec <= 0 || audio_hw_params->frame_size <= 0) {
-		av_log(NULL, AV_LOG_ERROR, "av_samples_get_buffer_size failed\n");
-		return -1;
-	}
-
-	// Retourne une taille de tampon cible simulée (ex: 2048 échantillons)
-	return 2048 * audio_hw_params->frame_size;
+    // Taille de période exprimée en octets pour conserver le sens de
+    // audio_hw_buf_size dans les calculs de synchronisation existants.
+    const auto periodFrames = config.periodSizeInFrames;
+    return static_cast<int>(periodFrames) * audio_hw_params->frame_size;
 }
 
 
@@ -2107,7 +2123,7 @@ static inline int cmp_audio_fmts(enum AVSampleFormat fmt1, int64_t channel_count
 
 // -----------------------------------------------------------------------------
 // Thread de décodage audio : audioq -> sampq.
-// Il ne touche jamais au contexte OpenAL.
+// Il ne touche jamais au périphérique miniaudio.
 // -----------------------------------------------------------------------------
 int CFFmfcPimpl::audio_decoder_thread(void* arg)
 {
@@ -2158,208 +2174,176 @@ int CFFmfcPimpl::audio_decoder_thread(void* arg)
 	return 0;
 }
 
+void CFFmfcPimpl::audio_data_callback(
+    ma_device* device,
+    void* output,
+    const void* /* input */,
+    ma_uint32 frameCount)
+{
+    auto* is = static_cast<VideoState*>(device ? device->pUserData : nullptr);
+    if (!output || !device)
+        return;
+
+    const size_t bytesPerFrame = static_cast<size_t>(device->playback.channels) * sizeof(int16_t);
+    const size_t requestedBytes = static_cast<size_t>(frameCount) * bytesPerFrame;
+    std::memset(output, 0, requestedBytes);
+
+    if (!is || is->abort_request || is->paused || bytesPerFrame == 0)
+        return;
+
+    // Le callback ne décode rien et ne prend aucun verrou : il ne fait que lire
+    // dans la file SPSC préallouée. En cas de sous-alimentation, le reste est muet.
+    const size_t copiedBytes = is->audio_pcm_queue.Read(
+        static_cast<uint8_t*>(output), requestedBytes);
+
+    const float gain = is->audio_volume.load(std::memory_order_relaxed);
+    if (gain <= 0.0f)
+    {
+        std::memset(output, 0, requestedBytes);
+    }
+    else if (gain < 0.9999f)
+    {
+        auto* samples = static_cast<int16_t*>(output);
+        const size_t sampleCount = copiedBytes / sizeof(int16_t);
+        for (size_t i = 0; i < sampleCount; ++i)
+        {
+            const long value = std::lround(static_cast<float>(samples[i]) * gain);
+            samples[i] = static_cast<int16_t>(std::clamp<long>(value, -32768, 32767));
+        }
+    }
+
+    const int64_t callbackTime = av_gettime_relative();
+    is->_pimpl->audio_callback_time.store(callbackTime, std::memory_order_release);
+
+    const double outputClock = is->audio_output_clock.load(std::memory_order_acquire);
+    const int serial = is->audio_output_serial.load(std::memory_order_acquire);
+    if (!std::isnan(outputClock) && is->audio_tgt.freq > 0 && serial >= 0)
+    {
+        const size_t queuedBytes = is->audio_pcm_queue.AvailableRead();
+        const double queuedSeconds = static_cast<double>(queuedBytes) /
+            static_cast<double>(is->audio_tgt.bytes_per_sec);
+        const double playedClock = outputClock - queuedSeconds;
+
+        is->_pimpl->set_clock_at(
+            &is->audclk,
+            playedClock,
+            serial,
+            static_cast<double>(callbackTime) / 1000000.0);
+        is->_pimpl->sync_clock_to_slave(&is->extclk, &is->audclk);
+    }
+}
+
 int CFFmfcPimpl::audio_thread(void* arg)
 {
-    VideoState* is = static_cast<VideoState*>(arg);
-    if (!is || !is->_pimpl)
+    auto* is = static_cast<VideoState*>(arg);
+    if (!is || !is->_pimpl || !is->audio_device_initialized)
         return AVERROR(EINVAL);
 
-    // 1. Activation obligatoire du contexte OpenAL dans ce thread spécifique
-    if (!is->al_context || !alcMakeContextCurrent(is->al_context))
+    is->_pimpl->audio_callback_time.store(av_gettime_relative(), std::memory_order_release);
+
+    const size_t bytesPerFrame = static_cast<size_t>(is->audio_tgt.frame_size);
+    if (bytesPerFrame == 0 || is->audio_tgt.bytes_per_sec <= 0)
+        return AVERROR(EINVAL);
+
+    const size_t targetQueuedBytes = std::min(
+        is->audio_pcm_queue.Capacity() / 2,
+        static_cast<size_t>(is->audio_tgt.bytes_per_sec / 5)); // environ 200 ms
+
+    bool deviceStarted = false;
+    int currentSerial = is->audioq.serial;
+    auto startTime = std::chrono::steady_clock::now();
+
+    const auto startDevice = [&]() -> bool
     {
-        av_log(nullptr, AV_LOG_ERROR, "OpenAL : Impossible d'activer le contexte audio dans ce thread.\n");
-        return -1;
-    }
+        if (deviceStarted)
+            return true;
 
-    const int channels = is->audio_tgt.ch_layout.nb_channels;
-    const ALenum al_format = (channels == 1) ? AL_FORMAT_MONO16 :
-                             (channels == 2) ? AL_FORMAT_STEREO16 : 0;
-
-    if (al_format == 0)
-    {
-        av_log(nullptr, AV_LOG_ERROR, "OpenAL : Nombre de canaux non supporté : %d\n", channels);
-        alcMakeContextCurrent(nullptr);
-        return -1;
-    }
-
-    if (is->audio_tgt.fmt != AV_SAMPLE_FMT_S16)
-    {
-        av_log(nullptr, AV_LOG_ERROR, "OpenAL : Format cible attendu invalide (S16 requis).\n");
-        alcMakeContextCurrent(nullptr);
-        return -1;
-    }
-
-    // Configuration initiale du volume
-    is->audio_volume = static_cast<float>(av_clip(is->_pimpl->percentVolume, 0, 100)) / 100.0f;
-    if (is->muted)
-        is->audio_volume = 0.0f;
-    alSourcef(is->al_source, AL_GAIN, is->audio_volume);
-
-    int queued_count = 0;
-    int retry_attempts = 0;
-
-    // 2. Remplissage initial de la file d'attente OpenAL (4 tampons)
-    for (int i = 0; i < 4 && !is->abort_request;)
-    {
-        const int audio_size = is->_pimpl->audio_decode_frame(is);
-
-        if (audio_size <= 0 || !is->audio_buf)
+        const ma_result result = ma_device_start(&is->audio_device);
+        if (result != MA_SUCCESS)
         {
-            // Tolérance d'attente au démarrage : on laisse quelques millisecondes 
-            // au décodeur pour alimenter la file 'sampq'
-            if (frame_queue_nb_remaining(&is->sampq) == 0 && retry_attempts < 100)
-            {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                retry_attempts++;
-                continue; 
-            }
-            break;
+            av_log(nullptr, AV_LOG_ERROR,
+                "miniaudio : impossible de démarrer la sortie audio (%s).\n",
+                ma_result_description(result));
+            return false;
         }
 
-        retry_attempts = 0; // Réinitialisation du compteur sur succès
+        deviceStarted = true;
+        return true;
+    };
 
-        alBufferData(is->al_buffers[i], al_format, is->audio_buf, audio_size, is->audio_tgt.freq);
-        ALenum error = alGetError();
-        if (error != AL_NO_ERROR)
-        {
-            av_log(nullptr, AV_LOG_ERROR, "OpenAL : alBufferData() initial a échoué (0x%04X)\n", error);
-            break;
-        }
-
-        alSourceQueueBuffers(is->al_source, 1, &is->al_buffers[i]);
-        error = alGetError();
-        if (error != AL_NO_ERROR)
-        {
-            av_log(nullptr, AV_LOG_ERROR, "OpenAL : alSourceQueueBuffers() initial a échoué (0x%04X)\n", error);
-            break;
-        }
-
-        ++queued_count;
-        ++i; 
-    }
-
-    if (queued_count == 0)
-    {
-        av_log(nullptr, AV_LOG_ERROR, "OpenAL : Aucun buffer audio disponible au démarrage.\n");
-        alcMakeContextCurrent(nullptr);
-        return -1;
-    }
-
-    // Lancement officiel de la lecture
-    alSourcePlay(is->al_source);
-    ALenum error = alGetError();
-    if (error != AL_NO_ERROR)
-    {
-        av_log(nullptr, AV_LOG_ERROR, "OpenAL : alSourcePlay() a échoué (0x%04X)\n", error);
-        alcMakeContextCurrent(nullptr);
-        return -1;
-    }
-
-    // 3. Boucle principale de streaming / streaming à la volée
     while (!is->abort_request && !exit_video.load(std::memory_order_acquire))
     {
+        // Après un seek ou un changement de flux, on arrête brièvement le
+        // périphérique pour vider proprement les échantillons de l'ancien serial.
+        const int queueSerial = is->audioq.serial;
+        if (queueSerial != currentSerial)
+        {
+            if (deviceStarted)
+            {
+                ma_device_stop(&is->audio_device);
+                deviceStarted = false;
+            }
+
+            is->audio_pcm_queue.Reset();
+            currentSerial = queueSerial;
+            is->audio_output_clock.store(NAN, std::memory_order_release);
+            is->audio_output_serial.store(-1, std::memory_order_release);
+            startTime = std::chrono::steady_clock::now();
+        }
+
         if (is->paused)
         {
-            ALint state = AL_INITIAL;
-            alGetSourcei(is->al_source, AL_SOURCE_STATE, &state);
-
-            if (state == AL_PLAYING)
-                alSourcePause(is->al_source);
-
-            av_usleep(10000); // Maintien d'une attente passive de 10ms si en pause
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
             continue;
         }
 
-        // Gestion dynamique et temps réel du volume / mute
-        is->audio_volume = static_cast<float>(av_clip(is->_pimpl->percentVolume, 0, 100)) / 100.0f;
-        if (is->muted)
-            is->audio_volume = 0.0f;
-        alSourcef(is->al_source, AL_GAIN, is->audio_volume);
-
-        // Récupération des buffers consommés par la carte son
-        ALint processed = 0;
-        alGetSourcei(is->al_source, AL_BUFFERS_PROCESSED, &processed);
-
-        while (processed > 0 && !is->abort_request)
+        const int audioSize = is->_pimpl->audio_decode_frame(is);
+        if (audioSize > 0 && is->audio_buf)
         {
-            ALuint buffer = 0;
-            alSourceUnqueueBuffers(is->al_source, 1, &buffer);
-            error = alGetError();
-            if (error != AL_NO_ERROR)
+            size_t offset = 0;
+            const auto* source = is->audio_buf;
+            const size_t totalBytes = static_cast<size_t>(audioSize);
+
+            while (offset < totalBytes && !is->abort_request &&
+                !exit_video.load(std::memory_order_acquire))
             {
-                av_log(nullptr, AV_LOG_ERROR, "OpenAL : alSourceUnqueueBuffers() a échoué (0x%04X)\n", error);
-                break;
+                const size_t written = is->audio_pcm_queue.Write(source + offset, totalBytes - offset);
+                offset += written;
+                if (written == 0)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
 
-            // Décodage de la frame PCM suivante
-            const int audio_size = is->_pimpl->audio_decode_frame(is);
-
-            // PROTECTION ANTI-UNDERFLOW CRITIQUE :
-            // Si la frame est vide (décodeur ralenti par un format exigeant ou exotique),
-            // on injecte un tampon de silence temporaire pour éviter l'effondrement d'OpenAL Soft.
-            if (audio_size <= 0 || !is->audio_buf)
+            if (offset == totalBytes)
             {
-                std::vector<uint8_t> silence(2048, 0); 
-                alBufferData(buffer, al_format, silence.data(), static_cast<ALsizei>(silence.size()), is->audio_tgt.freq);
-                alSourceQueueBuffers(is->al_source, 1, &buffer);
-                break;
+                is->audio_output_clock.store(is->audio_clock, std::memory_order_release);
+                is->audio_output_serial.store(is->audio_clock_serial, std::memory_order_release);
             }
-
-            // Injection des données PCM légitimes dans la file d'attente
-            alBufferData(buffer, al_format, is->audio_buf, audio_size, is->audio_tgt.freq);
-            error = alGetError();
-            if (error != AL_NO_ERROR)
-            {
-                av_log(nullptr, AV_LOG_ERROR, "OpenAL : alBufferData() en flux a échoué (0x%04X)\n", error);
-                break;
-            }
-
-            alSourceQueueBuffers(is->al_source, 1, &buffer);
-            error = alGetError();
-            if (error != AL_NO_ERROR)
-            {
-                av_log(nullptr, AV_LOG_ERROR, "OpenAL : alSourceQueueBuffers() en flux a échoué (0x%04X)\n", error);
-                break;
-            }
-
-            --processed;
+        }
+        else
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
 
-        // SÉCURITÉ REPRISE DE LECTURE AUTOMATIQUE :
-        // Si OpenAL Soft est tombé en rupture totale de stock temporaire, il passe à l'état STOPPED.
-        // On force la relance immédiate dès que la file d'attente contient de nouveau du son.
-        ALint state = AL_STOPPED;
-        ALint queued = 0;
-        alGetSourcei(is->al_source, AL_SOURCE_STATE, &state);
-        alGetSourcei(is->al_source, AL_BUFFERS_QUEUED, &queued);
+        // Le volume reste modifiable pendant la lecture, sans toucher au device
+        // depuis le thread de l'interface.
+        const int volume = std::clamp(is->_pimpl->percentVolume.load(std::memory_order_relaxed), 0, 100);
+        const float gain = is->muted.load(std::memory_order_relaxed)
+            ? 0.0f
+            : static_cast<float>(volume) / 100.0f;
+        is->audio_volume.store(gain, std::memory_order_relaxed);
 
-        if (state != AL_PLAYING && queued > 0 && !is->paused)
+        const auto elapsed = std::chrono::steady_clock::now() - startTime;
+        if (!deviceStarted &&
+            (is->audio_pcm_queue.AvailableRead() >= targetQueuedBytes ||
+             elapsed >= std::chrono::milliseconds(150)))
         {
-            alSourcePlay(is->al_source);
+            if (!startDevice())
+                return AVERROR_EXTERNAL;
         }
-
-        // 4. Synchronisation temporelle (Horloge Maîtresse)
-        is->_pimpl->audio_callback_time = av_gettime_relative();
-
-        if (!isnan(is->audio_clock))
-        {
-            is->_pimpl->set_clock_at(
-                &is->audclk,
-                is->audio_clock,
-                is->audio_clock_serial,
-                is->_pimpl->audio_callback_time / 1000000.0
-            );
-
-            // Synchronisation de l'horloge système globale sur l'audio
-            is->_pimpl->sync_clock_to_slave(&is->extclk, &is->audclk);
-        }
-
-        av_usleep(5000); // Sommeil léger de 5ms pour décharger le processeur
     }
 
-    // 5. Fermeture et désactivation du thread
-    alSourceStop(is->al_source);
-    alcMakeContextCurrent(nullptr);
+    if (deviceStarted)
+        ma_device_stop(&is->audio_device);
 
     return 0;
 }
@@ -2648,7 +2632,7 @@ int CFFmfcPimpl::stream_component_open(VideoState* is, int stream_index)
 			if ((ret = decoder_start(&is->auddec, audio_decoder_thread, "audio_decoder", is)) < 0)
 				goto out;
 
-			// Thread 2 : lecture OpenAL sampq -> périphérique audio.
+			// Thread producteur : alimentation du tampon PCM consommé par miniaudio.
 		try
 		{
 			is->audio_tid = std::thread(audio_thread, is);
@@ -2656,7 +2640,7 @@ int CFFmfcPimpl::stream_component_open(VideoState* is, int stream_index)
 		catch (const std::system_error& e)
 		{
 			av_log(nullptr, AV_LOG_ERROR,
-				"Impossible de créer le thread audio OpenAL : %s\n", e.what());
+				"Impossible de créer le thread audio miniaudio : %s\n", e.what());
 			decoder_abort(&is->auddec, &is->sampq);
 			ret = AVERROR(ENOMEM);
 			goto out;
@@ -2739,37 +2723,19 @@ void CFFmfcPimpl::stream_component_close(VideoState* is, int stream_index)
 		// 1. Arrêt du décodage : abort_request réveille sampq et stoppe le thread de décodage FFmpeg.
 		decoder_abort(&is->auddec, &is->sampq);
 
-		// 2. Le thread OpenAL peut maintenant sortir de sa boucle et de audio_decode_frame().
-		if (is->audio_tid.joinable())
-			is->audio_tid.join();
+        // Le producteur doit terminer avant l'arrêt du périphérique.
+        if (is->audio_tid.joinable())
+            is->audio_tid.join();
 
-		// NETTOYAGE OPENAL SÉCURISÉ
-		if (is->al_source) {
-			alSourceStop(is->al_source);
-			
-			// CORRECTION : Détacher impérativement tous les buffers de la source 
-			// avant de tenter de les supprimer, sinon OpenAL ignorera alDeleteBuffers.
-			alSourcei(is->al_source, AL_BUFFER, 0);
-			
-			alDeleteSources(1, &is->al_source);
-			is->al_source = 0;
-		}
-		
-		if (is->al_buffers[0] != 0) {
-			alDeleteBuffers(4, is->al_buffers);
-			memset(is->al_buffers, 0, sizeof(is->al_buffers));
-		}
-		
-		if (is->al_context) {
-			alcMakeContextCurrent(NULL);
-			alcDestroyContext(is->al_context);
-			is->al_context = nullptr;
-		}
-		
-		if (is->al_device) {
-			alcCloseDevice(is->al_device);
-			is->al_device = nullptr;
-		}
+        if (is->audio_device_initialized)
+        {
+            ma_device_uninit(&is->audio_device);
+            is->audio_device_initialized = false;
+        }
+
+        is->audio_pcm_queue.buffer.clear();
+        is->audio_pcm_queue.bytesPerFrame = 0;
+
 
 		// Nettoyage FFmpeg Audio
 		decoder_destroy(&is->auddec);
@@ -3341,11 +3307,10 @@ CFFmfcPimpl::VideoState* CFFmfcPimpl::stream_open(const char* filename, AVInputF
 
 	is->audio_clock_serial = -1;
 
-	// CORRECTION ICI : Conversion du pourcentage (0-100) en gain OpenAL (0.0f - 1.0f)
-	int clamped_percent = av_clip(percentVolume, 0, 100);
-	is->audio_volume = static_cast<float>(clamped_percent) / 100.0f;
-
-	is->muted = 0;
+    // Volume initial (0-100), appliqué dans le callback miniaudio.
+    const int clampedPercent = av_clip(percentVolume.load(std::memory_order_relaxed), 0, 100);
+    is->audio_volume.store(static_cast<float>(clampedPercent) / 100.0f, std::memory_order_relaxed);
+    is->muted.store(0, std::memory_order_relaxed);
 	is->av_sync_type = av_sync_type;
 
 	// Démarrage du thread de lecture avec std::thread à la place de SDL_CreateThread

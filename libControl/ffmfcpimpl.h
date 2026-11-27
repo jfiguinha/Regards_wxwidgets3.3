@@ -1,11 +1,7 @@
 #pragma once
 
 #include <header.h>
-
-#include <atomic>
-#include <cstdint>
-#include <thread>
-#include <condition_variable>
+#include <miniaudio.h>
 #include "VideoControlInterface.h"
 
 extern "C"
@@ -41,8 +37,8 @@ extern "C"
 #endif
 }
 
-#include <AL/al.h>
-#include <AL/alc.h>
+
+struct ma_device;
 
 // -----------------------------------------------------------------------------
 // Configuration
@@ -357,6 +353,111 @@ public:
     };
 
 
+    // File circulaire SPSC : un seul thread producteur (décodage) et le callback
+    // miniaudio comme unique consommateur. Aucun mutex ni allocation dans le callback.
+    struct AudioPcmQueue
+    {
+        std::vector<uint8_t> buffer;
+        size_t bytesPerFrame = 0;
+        std::atomic<uint64_t> readPosition{ 0 };
+        std::atomic<uint64_t> writePosition{ 0 };
+
+        bool Initialize(size_t capacityBytes, size_t frameSize)
+        {
+            if (frameSize == 0 || capacityBytes < frameSize)
+                return false;
+
+            capacityBytes -= capacityBytes % frameSize;
+            try
+            {
+                buffer.assign(capacityBytes, 0);
+            }
+            catch (...)
+            {
+                buffer.clear();
+                return false;
+            }
+
+            bytesPerFrame = frameSize;
+            readPosition.store(0, std::memory_order_relaxed);
+            writePosition.store(0, std::memory_order_relaxed);
+            return true;
+        }
+
+        size_t Capacity() const noexcept { return buffer.size(); }
+
+        size_t AvailableRead() const noexcept
+        {
+            const auto write = writePosition.load(std::memory_order_acquire);
+            const auto read = readPosition.load(std::memory_order_relaxed);
+            return static_cast<size_t>(write - read);
+        }
+
+        size_t AvailableWrite() const noexcept
+        {
+            const auto read = readPosition.load(std::memory_order_acquire);
+            const auto write = writePosition.load(std::memory_order_relaxed);
+            const auto used = static_cast<size_t>(write - read);
+            return used <= buffer.size() ? buffer.size() - used : 0;
+        }
+
+        size_t Write(const uint8_t* source, size_t bytes) noexcept
+        {
+            if (!source || buffer.empty() || bytesPerFrame == 0)
+                return 0;
+
+            const auto read = readPosition.load(std::memory_order_acquire);
+            const auto write = writePosition.load(std::memory_order_relaxed);
+            const size_t used = static_cast<size_t>(write - read);
+            if (used > buffer.size())
+                return 0;
+
+            bytes = std::min(bytes, buffer.size() - used);
+            bytes -= bytes % bytesPerFrame;
+            if (bytes == 0)
+                return 0;
+
+            const size_t offset = static_cast<size_t>(write % buffer.size());
+            const size_t firstPart = std::min(bytes, buffer.size() - offset);
+            std::memcpy(buffer.data() + offset, source, firstPart);
+            if (bytes > firstPart)
+                std::memcpy(buffer.data(), source + firstPart, bytes - firstPart);
+
+            writePosition.store(write + bytes, std::memory_order_release);
+            return bytes;
+        }
+
+        size_t Read(uint8_t* destination, size_t bytes) noexcept
+        {
+            if (!destination || buffer.empty() || bytesPerFrame == 0)
+                return 0;
+
+            const auto write = writePosition.load(std::memory_order_acquire);
+            const auto read = readPosition.load(std::memory_order_relaxed);
+            const size_t available = static_cast<size_t>(write - read);
+            bytes = std::min(bytes, available);
+            bytes -= bytes % bytesPerFrame;
+            if (bytes == 0)
+                return 0;
+
+            const size_t offset = static_cast<size_t>(read % buffer.size());
+            const size_t firstPart = std::min(bytes, buffer.size() - offset);
+            std::memcpy(destination, buffer.data() + offset, firstPart);
+            if (bytes > firstPart)
+                std::memcpy(destination + firstPart, buffer.data(), bytes - firstPart);
+
+            readPosition.store(read + bytes, std::memory_order_release);
+            return bytes;
+        }
+
+        // À appeler uniquement lorsque le périphérique miniaudio est arrêté.
+        void Reset() noexcept
+        {
+            readPosition.store(0, std::memory_order_relaxed);
+            writePosition.store(0, std::memory_order_relaxed);
+        }
+    };
+
     // -------------------------------------------------------------------------
     // Video state
     // -------------------------------------------------------------------------
@@ -369,16 +470,16 @@ public:
 
         std::thread read_tid;
 
-        // Thread de sortie audio OpenAL.
+        // Thread producteur PCM vers la sortie miniaudio.
         std::thread audio_tid;
 
         AVInputFormat* iformat = nullptr;
 
-        int abort_request = 0;
+        std::atomic<int> abort_request{ 0 };
 
         int force_refresh = 0;
 
-        int paused = 0;
+        std::atomic<int> paused{ 0 };
         int last_paused = 0;
 
         int queue_attachments_req = 0;
@@ -436,9 +537,14 @@ public:
 
         int audio_write_buf_size = 0;
 
-        float audio_volume = 1.0f;
+        std::atomic<float> audio_volume{ 1.0f };
+        std::atomic<int> muted{ 0 };
 
-        int muted = 0;
+        ma_device audio_device{};
+        bool audio_device_initialized = false;
+        AudioPcmQueue audio_pcm_queue;
+        std::atomic<double> audio_output_clock{ NAN };
+        std::atomic<int> audio_output_serial{ -1 };
 
         AudioParams audio_src;
         AudioParams audio_filter_src;
@@ -555,10 +661,6 @@ public:
         AVFilterGraph* agraph = nullptr;
 
 
-        ALCdevice* al_device = nullptr;
-        ALCcontext* al_context = nullptr;
-        ALuint al_source = 0;
-        ALuint al_buffers[4] = { 0 };
     };
 
 
@@ -725,7 +827,14 @@ public:
     // Décodage : audioq -> sampq
     static int audio_decoder_thread(void* arg);
 
-    // Lecture OpenAL : sampq -> périphérique audio
+    // Callback temps réel miniaudio : copie uniquement le PCM pré-décodé.
+    static void audio_data_callback(
+        ma_device* device,
+        void* output,
+        const void* input,
+        ma_uint32 frameCount);
+
+    // Producteur : sampq -> file PCM circulaire.
     static int audio_thread(void* arg);
 
 
@@ -990,7 +1099,7 @@ public:
 #endif
 
     bool isOpenGLDecoding = false;
-    int percentVolume = 100;
+    std::atomic<int> percentVolume{ 100 };
     static CVideoControlInterface* dlg;
     wxWindow* parent = nullptr;
 
@@ -1067,7 +1176,7 @@ private:
     // Audio
     // -------------------------------------------------------------------------
 
-    int muted = 0;
+    std::atomic<int> muted{ 0 };
 
 
 
@@ -1141,7 +1250,7 @@ private:
     // Playback
     // -------------------------------------------------------------------------
 
-    int64_t audio_callback_time = 0;
+    std::atomic<int64_t> audio_callback_time{ 0 };
 
 
 
