@@ -9,8 +9,11 @@ extern "C" {
 class CDataAVFrame
 {
 public:
-	CDataAVFrame()
-	{}
+	CDataAVFrame() = default;
+
+	// L'objet possède un AVFrame* : copie interdite (double av_frame_free).
+	CDataAVFrame(const CDataAVFrame&) = delete;
+	CDataAVFrame& operator=(const CDataAVFrame&) = delete;
 
 	virtual ~CDataAVFrame()
 	{
@@ -26,9 +29,9 @@ public:
 
 	float sample_aspect_ratio = 0.0;
 	cv::Mat matFrame;
-	int width;
-	int height;
+	int width = 0;
+	int height = 0;
 	bool isHardwareDecoding = false;
-	float ratioVideo;
+	float ratioVideo = 1.0f;
 	AVFrame* dst = nullptr;
 };

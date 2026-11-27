@@ -188,6 +188,26 @@ protected:
 	
 
     int Play(const wxString& movie);
+	// ---------------------------------------------------------------------
+	// Helpers internes (refactorisation, aucune API publique modifiée)
+	// ---------------------------------------------------------------------
+	double GetScaleFactor() const;
+	void NotifyPreviewWindow(wxEventType eventType);
+	void PostMoveToParent(wxEventType eventType);
+	void PersistOrientation();
+	void RotateBy(int degrees);
+	wxString GetConfiguredHardwareDecoder() const;
+	float GetAdjustedSrcWidth();
+	void GetInterpolationParameters(int& filterInterpolation, int& widthOutput, int& heightOutput, wxRect& rc);
+	void StopFpsTimer();
+
+	// Étapes de OnPaint3D
+	void ConvertFrameForOpenCL(bool useOpenCL, bool hasAVFrame, bool applyEffects);
+	void UploadVideoTexture(bool useOpenCL, bool hasAVFrame, bool applyEffects, CRegardsConfigParam* regardsParam);
+	void DrawVideoFrame(CRenderOpenGL* renderOpenGL, double scaleFactor, int widthOutput, int heightOutput, wxRect& rc);
+	void DrawSubtitles(CRenderOpenGL* renderOpenGL, double scaleFactor);
+	void ScheduleVideoStart();
+
 	wxFloatRect floatRect;
 
 
@@ -197,24 +217,24 @@ protected:
 	bool mouseBlock = false;
 	float centerX = 0;
 	float centerY = 0;
-	bool subtilteUpdate;
-	int old_width;
-	int old_height;
-	bool pause;
+	bool subtilteUpdate = false;
+	int old_width = 0;
+	int old_height = 0;
+	bool pause = false;
 	wxString filename;
 	bool reinititTexture = false;
-	bool newVideo;
-	bool videoEnd;
-	bool stopVideo;
+	bool newVideo = true;
+	bool videoEnd = true;
+	bool stopVideo = false;
 	bool isDiaporama = false;
-	bool exit;
-	bool quitWindow;
-	bool videoStart;
+	bool exit = false;
+	bool quitWindow = false;
+	bool videoStart = false;
 	wxString msgFrame = "";
-	CWindowMain* windowMain;
+	CWindowMain* windowMain = nullptr;
 
-	bool initStart;
-	bool videoRenderStart;
+	bool initStart = false;
+	bool videoRenderStart = false;
 	wxString standByMovie;
 
 	wxCursor hCursorHand;
@@ -227,21 +247,21 @@ protected:
     
     
 	cv::Mat matScreen;
-	std::atomic<float> video_aspect_ratio;
-	std::atomic<int> widthVideo;
-	std::atomic<int> heightVideo;
+	std::atomic<float> video_aspect_ratio{ 0.0f };
+	std::atomic<int> widthVideo{ 0 };
+	std::atomic<int> heightVideo{ 0 };
     std::atomic<float> ratioVideo{1.0f};
-	std::atomic<bool> isAvailable;
-	int angle;
+	std::atomic<bool> isAvailable{ true };
+	int angle = 0;
     
-	bool flipV;
-	bool flipH;
+	bool flipV = false;
+	bool flipH = false;
 	bool oldBicubic = false;
 	bool repeatVideo = false;
 	int isCPU = -1;
 
 
-	int nbFrame;
+	int nbFrame = 0;
 	wxString message;
 	cv::Mat pictureSubtitle;
 	
@@ -299,12 +319,12 @@ protected:
 	int filmcolorisation = 0;
 
 
-	IVideoInterface* eventPlayer;
-	CRegardsConfigParam* config;
+	IVideoInterface* eventPlayer = nullptr;
+	CRegardsConfigParam* config = nullptr;
 	
 	
 	CRenderOpenGL* renderOpenGL = nullptr;
-	wxWindow* window;
+	wxWindow* window = nullptr;
 	CVideoEffectParameter videoEffectParameter;
 
 	std::unique_ptr<IEffectVideo> openclEffectYUV = nullptr;

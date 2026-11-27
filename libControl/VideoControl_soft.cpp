@@ -37,6 +37,8 @@ using namespace Regards::Sqlite;
 #define TIMER_SUBTITLE 0x10004
 
 extern AppContext application_context;
+// NOTE (refactorisation) : variable globale apparemment inutilisée dans ce fichier.
+// Conservée : un autre fichier pourrait la déclarer en extern.
 AVFrame* copyFrameBuffer = nullptr;
 
 
@@ -44,30 +46,8 @@ AVFrame* copyFrameBuffer = nullptr;
 
 CVideoControlSoft::CVideoControlSoft(CWindowMain* windowMain, wxWindow* window, IVideoInterface* eventPlayer)
 {
-	renderBitmapOpenGL = nullptr;
+	// Les valeurs par défaut des membres sont maintenant dans VideoControl_soft.h
 	this->window = window;
-	hq3d = nullptr; // new Chqdn3d(videoEffectParameter.denoisingLevel);
-	widthVideo = 0;
-	heightVideo = 0;
-	subtilteUpdate = false;
-	startingTime = 0;
-	old_width = 0;
-	old_height = 0;
-	isAvailable = true;
-	pause = false;
-	config = nullptr;
-	angle = 0;
-	flipV = false;
-	newVideo = true;
-	flipH = false;
-	videoEnd = true;
-	exit = false;
-	quitWindow = false;
-	videoStart = false;
-	videoRenderStart = false;
-	video_aspect_ratio = 0.0;
-	config = CParamInit::getInstance();
-	pause = false;
 	this->windowMain = windowMain;
 	this->eventPlayer = eventPlayer;
 
@@ -76,24 +56,107 @@ CVideoControlSoft::CVideoControlSoft(CWindowMain* windowMain, wxWindow* window, 
 	floatRect.top = 0.0f;
 	floatRect.bottom = 1.0f;
 
-	openclEffectYUV = nullptr;
 	hCursorHand = CResourceCursor::GetClosedHand();
-    
-    CRegardsConfigParam* config = CParamInit::getInstance();
-    if (config != nullptr)
-	{
-		CVideoEffectParameter * parameter = config->GetVideoEffectParameter();
-		videoEffectParameter = *parameter;
-		videoEffectParameter.interpolation = config->GetInterpolationType();
-		autoconstrast = videoEffectParameter.autoConstrast;
-		applyStabilization = videoEffectParameter.stabilizeVideo;
-		filmEnhance = videoEffectParameter.filmEnhance;
-		filmcolorisation = videoEffectParameter.filmcolorisation;
-    }
 
-    
-   
-    
+	config = CParamInit::getInstance();
+	if (config != nullptr)
+	{
+		CVideoEffectParameter* parameter = config->GetVideoEffectParameter();
+		if (parameter != nullptr)
+		{
+			videoEffectParameter = *parameter;
+			videoEffectParameter.interpolation = config->GetInterpolationType();
+			autoconstrast = videoEffectParameter.autoConstrast;
+			applyStabilization = videoEffectParameter.stabilizeVideo;
+			filmEnhance = videoEffectParameter.filmEnhance;
+			filmcolorisation = videoEffectParameter.filmcolorisation;
+		}
+	}
+}
+
+// ---------------------------------------------------------------------
+// Helpers internes
+// ---------------------------------------------------------------------
+
+double CVideoControlSoft::GetScaleFactor() const
+{
+#ifndef WIN32
+	return parentRender != nullptr ? parentRender->GetContentScaleFactor() : 1.0;
+#else
+	return 1.0;
+#endif
+}
+
+void CVideoControlSoft::NotifyPreviewWindow(wxEventType eventType)
+{
+	wxWindow* previewWindow = wxWindow::FindWindowById(PREVIEWVIEWERID);
+	if (previewWindow != nullptr)
+	{
+		wxCommandEvent evt(eventType);
+		previewWindow->GetEventHandler()->AddPendingEvent(evt);
+	}
+}
+
+void CVideoControlSoft::PostMoveToParent(wxEventType eventType)
+{
+	wxWindow* parent = parentRender != nullptr ? parentRender->GetParent() : nullptr;
+	if (parent != nullptr)
+	{
+		wxCommandEvent evt(eventType);
+		parent->GetEventHandler()->AddPendingEvent(evt);
+	}
+}
+
+void CVideoControlSoft::PersistOrientation()
+{
+	CSqlPhotos sqlPhotos;
+	const int exif = application_context.GetExifFromAngleAndFlip(angle, flipH ? 1 : 0, flipV ? 1 : 0);
+	sqlPhotos.UpdatePhotoExif(filename, exif);
+}
+
+void CVideoControlSoft::RotateBy(int degrees)
+{
+	angle += degrees;
+	angle = angle % 360;
+	CalculPositionPicture(centerX, centerY);
+	UpdateScrollBar();
+	PersistOrientation();
+}
+
+wxString CVideoControlSoft::GetConfiguredHardwareDecoder() const
+{
+	CRegardsConfigParam* param = CParamInit::getInstance();
+	if (param != nullptr)
+		return param->GetHardwareDecoder();
+	return wxString();
+}
+
+void CVideoControlSoft::StopFpsTimer()
+{
+	if (fpsTimer)
+		fpsTimer->Stop();
+}
+
+float CVideoControlSoft::GetAdjustedSrcWidth()
+{
+	const float ratio = GetMovieRatio();
+
+	return ratio != 1.0f
+		? static_cast<float>(heightVideo) * ratio
+		: static_cast<float>(widthVideo);
+}
+
+void CVideoControlSoft::GetInterpolationParameters(int& filterInterpolation, int& widthOutput, int& heightOutput, wxRect& rc)
+{
+	filterInterpolation = 0;
+	widthOutput = 0;
+	heightOutput = 0;
+	rc = wxRect(0, 0, 0, 0);
+	CalculPositionVideo(widthOutput, heightOutput, rc);
+
+	CRegardsConfigParam* regardsParam = CParamInit::getInstance();
+	if (regardsParam != nullptr)
+		filterInterpolation = regardsParam->GetInterpolationType();
 }
 
 vector<int> CVideoControlSoft::GetListTimer()
@@ -352,12 +415,7 @@ void CVideoControlSoft::OnMouseMove(wxMouseEvent& event)
 ////////////////////////////////////////////////////////////////////////////////
 void CVideoControlSoft::TestMaxX()
 {
-	float bitmapRatioWidth = GetBitmapWidth();
-	float screenWidth = static_cast<float>(parentRender->GetSize().GetWidth());
-	float posLargeurMax = bitmapRatioWidth - screenWidth;
-
-
-	int xValue = posLargeurMax;
+	const int xValue = static_cast<int>(GetLargeurMax());
 
 	if (posLargeur >= xValue)
 		posLargeur = xValue;
@@ -371,12 +429,7 @@ void CVideoControlSoft::TestMaxX()
 ////////////////////////////////////////////////////////////////////////////////
 void CVideoControlSoft::TestMaxY()
 {
-	float bitmapRatioHeight = GetBitmapHeight();
-	float screenHeight = static_cast<float>(parentRender->GetSize().GetHeight());
-	float posHauteurMax = bitmapRatioHeight - screenHeight;
-
-
-	int yValue = posHauteurMax;
+	const int yValue = static_cast<int>(GetHauteurMax());
 
 	if (posHauteur >= yValue)
 		posHauteur = yValue;
@@ -400,7 +453,8 @@ void CVideoControlSoft::OnSetPosition(wxCommandEvent& event)
 	if (openCVStabilization != nullptr)
 		openCVStabilization->Init();
 
-	ffmfc->SetTimePosition(timeToSeek);
+	if (ffmfc)
+		ffmfc->SetTimePosition(timeToSeek);
 
 }
 
@@ -441,6 +495,10 @@ void CVideoControlSoft::OnKeyUp(wxKeyEvent& event)
 
 void CVideoControlSoft::MoveTop()
 {
+	// NOTE (refactorisation) : volontairement NON factorisé avec Move*.
+	// Ici l'événement est construit avec (wxEVT_NULL, wxEVENT_MOVETOP) alors que
+	// les trois autres utilisent wxCommandEvent(type). Probablement un oubli,
+	// mais le corriger changerait le comportement.
 	wxWindow* parent = parentRender->GetParent();
 
 	if (parent != nullptr)
@@ -452,24 +510,12 @@ void CVideoControlSoft::MoveTop()
 
 void CVideoControlSoft::MoveLeft()
 {
-	wxWindow* parent = parentRender->GetParent();
-
-	if (parent != nullptr)
-	{
-		wxCommandEvent evt(wxEVENT_MOVELEFT);
-		parent->GetEventHandler()->AddPendingEvent(evt);
-	}
+	PostMoveToParent(wxEVENT_MOVELEFT);
 }
 
 void CVideoControlSoft::MoveBottom()
 {
-	wxWindow* parent = parentRender->GetParent();
-
-	if (parent != nullptr)
-	{
-		wxCommandEvent evt(wxEVENT_MOVEBOTTOM);
-		parent->GetEventHandler()->AddPendingEvent(evt);
-	}
+	PostMoveToParent(wxEVENT_MOVEBOTTOM);
 }
 
 vector<int> CVideoControlSoft::GetZoomValue()
@@ -619,13 +665,7 @@ void CVideoControlSoft::UpdateScrollBar()
 
 void CVideoControlSoft::MoveRight()
 {
-	wxWindow* parent = parentRender->GetParent();
-
-	if (parent != nullptr)
-	{
-		wxCommandEvent evt(wxEVENT_MOVERIGHT);
-		parent->GetEventHandler()->AddPendingEvent(evt);
-	}
+	PostMoveToParent(wxEVENT_MOVERIGHT);
 }
 
 void CVideoControlSoft::ZoomOn()
@@ -709,6 +749,7 @@ void CVideoControlSoft::VideoRotation(wxCommandEvent& event)
 		inverseRotation = config->GetInverseVideoRotation();
 	if (inverseRotation == 0)
 	{
+		// NOTE : 90 et -90 donnent tous deux 270 (comportement historique conservé).
 		if (rotation == 90)
 			angle = 270;
 		else if (rotation == -90)
@@ -841,51 +882,45 @@ CEffectParameter* CVideoControlSoft::GetParameter()
 
 bool CVideoControlSoft::GetProcessEnd()
 {
-    printf("CVideoControlSoft::GetProcessEnd() \n");
-    
-	if (!videoEnd)
-	{
-		if (stopVideo && !processVideoEnd)
-		{
-			if (!videoEnd)
-			{
-				ffmfc->Quit();
-				processVideoEnd = true;
-			}
-		}
-	}
+	// NOTE : printf conservé tel quel (trace historique).
+	printf("CVideoControlSoft::GetProcessEnd() \n");
 
+	if (!videoEnd && stopVideo && !processVideoEnd)
+	{
+		if (ffmfc)
+			ffmfc->Quit();
+		processVideoEnd = true;
+	}
 
 	return videoEnd;
 }
 
 void CVideoControlSoft::OnIdle(wxIdleEvent& evt)
 {
-	//
 	if (endProgram && videoRenderStart && !quitWindow)
 	{
-		fpsTimer->Stop();
+		StopFpsTimer();
 		quitWindow = true;
 		exit = true;
-		if (!videoEnd)
+		if (!videoEnd && ffmfc)
 		{
 			if (ffmfc->Quit())
 			{
 				wxCommandEvent localevent;
 				EndVideoThread(localevent);
-				//videoEnd = true;
 			}
 		}
 	}
 
-	
 	// Capture atomique de l'état pour éviter les entrelacements
 	if (pause && needToRefresh.exchange(false))
 	{
 		parentRender->Refresh();
 	}
 
-    needToRefresh = false;
+	// NOTE : needToRefresh est remis à false même hors pause (comportement
+	// historique conservé : une demande de rafraîchissement hors pause est perdue).
+	needToRefresh = false;
 }
 
 
@@ -902,23 +937,15 @@ void CVideoControlSoft::OnShowFPS(wxTimerEvent& event)
 
 void CVideoControlSoft::OnPlayStart(wxTimerEvent& event)
 {
-    wxString hardwareDecoder = "";
-    CRegardsConfigParam* config = CParamInit::getInstance();
-    if (config != nullptr)
-        hardwareDecoder = config->GetHardwareDecoder();
-    
-	ffmfc->SetFile(this, filename,
-                   isHardwareDecoder ? hardwareDecoder : "none", isOpenGLDecoding, GetSoundVolume());
+	if (!ffmfc)
+		return;
+
+	ffmfc->SetFile(this, filename, GetAcceleratorHardware(), isOpenGLDecoding, GetSoundVolume());
 }
 
 wxString CVideoControlSoft::GetAcceleratorHardware()
 {
-    wxString hardwareDecoder = "";
-    CRegardsConfigParam* config = CParamInit::getInstance();
-    if (config != nullptr)
-        hardwareDecoder = config->GetHardwareDecoder();
-    
-    return isHardwareDecoder ? hardwareDecoder : "none";
+	return isHardwareDecoder ? GetConfiguredHardwareDecoder() : wxString("none");
 }
 
 void CVideoControlSoft::EndVideoThread(wxCommandEvent& event)
@@ -926,26 +953,22 @@ void CVideoControlSoft::EndVideoThread(wxCommandEvent& event)
 	if (!endProgram)
 	{
 		videoEnd = true;
-		//if (videoRenderStart)
-		//{
 		if (eventPlayer != nullptr)
 		{
 			eventPlayer->OnPositionVideo(0);
 			eventPlayer->OnVideoEnd();
 		}
-		fpsTimer->Stop();
+		StopFpsTimer();
 		videoRenderStart = false;
 		stopVideo = true;
-		//}
 	}
 	else
 	{
-		fpsTimer->Stop();
+		StopFpsTimer();
 		videoRenderStart = false;
 		stopVideo = true;
 		videoEnd = true;
 	}
-
 
 	if (startVideoAfterProblem)
 	{
@@ -957,30 +980,28 @@ void CVideoControlSoft::EndVideoThread(wxCommandEvent& event)
 
 void CVideoControlSoft::StopVideoThread(wxCommandEvent& event)
 {
-	//OnStop(filename);
-	if (!stopVideo)
-	{
-		//this->OnPause();
-		if (eventPlayer != nullptr)
-		{
-			eventPlayer->OnPositionVideo(0);
-			eventPlayer->OnVideoStop();
-		}
-		fpsTimer->Stop();
-		videoRenderStart = false;
-		stopVideo = true;
-		videoStart = false;
+	if (stopVideo)
+		return;
 
-		if (repeatVideo && !endProgram && !isDiaporama && filename == ffmfc->Getfilename())
-		{
-			PlayMovie(filename, true);
-		}
-        
-        if(startVideoAfterProblem)
-        {
-            PlayMovie(filename, true);
-            startVideoAfterProblem = false;
-        }
+	if (eventPlayer != nullptr)
+	{
+		eventPlayer->OnPositionVideo(0);
+		eventPlayer->OnVideoStop();
+	}
+	StopFpsTimer();
+	videoRenderStart = false;
+	stopVideo = true;
+	videoStart = false;
+
+	if (repeatVideo && !endProgram && !isDiaporama && ffmfc && filename == ffmfc->Getfilename())
+	{
+		PlayMovie(filename, true);
+	}
+
+	if (startVideoAfterProblem)
+	{
+		PlayMovie(filename, true);
+		startVideoAfterProblem = false;
 	}
 }
 
@@ -1043,9 +1064,12 @@ void CVideoControlSoft::OnSetSubtitle(wxCommandEvent& event)
 
 		subtilteUpdate = true;
 		typeSubtitle = 1;
-		if (assSubtitleTimer->IsRunning())
-			assSubtitleTimer->Stop();
-		assSubtitleTimer->StartOnce(timing);
+		if (assSubtitleTimer)
+		{
+			if (assSubtitleTimer->IsRunning())
+				assSubtitleTimer->Stop();
+			assSubtitleTimer->StartOnce(timing);
+		}
 
 		delete textSub;
 	}
@@ -1115,7 +1139,7 @@ int CVideoControlSoft::Play(const wxString& movie)
 		{
 			openCVStabilization.reset();
 
-			if (playStartTimer->IsRunning())
+			if (playStartTimer && playStartTimer->IsRunning())
 				playStartTimer->Stop();
 			
 			videoEffectParameter.ratioSelect = 0;
@@ -1172,27 +1196,25 @@ int CVideoControlSoft::Play(const wxString& movie)
 
 void CVideoControlSoft::VideoStart(wxCommandEvent& event)
 {
-	if(eventPlayer != nullptr)
+	if (eventPlayer != nullptr)
 		eventPlayer->OnVideoStart();
-	if (startVideo)
-	{
-		ffmfc->Play();
-        
-		pause = false;
-		videoEnd = false;
-		videoStart = true;
 
-		Resize();
+	if (!startVideo)
+		return;
+
+	if (ffmfc)
+		ffmfc->Play();
+
+	pause = false;
+	videoEnd = false;
+	videoStart = true;
+
+	Resize();
+	if (fpsTimer)
 		fpsTimer->Start(1000);
-		ShrinkVideo();
-		
-		wxWindow* window = wxWindow::FindWindowById(PREVIEWVIEWERID);
-		if (window != nullptr)
-		{
-			wxCommandEvent evt(wxEVENT_HIDESAVEBUTTON);
-			window->GetEventHandler()->AddPendingEvent(evt);
-		}
-	}
+	ShrinkVideo();
+
+	NotifyPreviewWindow(wxEVENT_HIDESAVEBUTTON);
 }
 
 int CVideoControlSoft::getWidth()
@@ -1275,74 +1297,42 @@ void CVideoControlSoft::OnPaint3D(wxGLCanvas* canvas, CRenderOpenGL* renderOpenG
 	if (canvas == nullptr || renderOpenGL == nullptr)
 		return;
 
+	// NOTE : les sorties anticipées ci-dessous laissent isAvailable à false
+	// (comportement historique conservé).
 	isAvailable = false;
 
 #ifdef _DEBUG
 	const auto renderStart = std::chrono::high_resolution_clock::now();
 #endif
 
-	// ---------------------------------------------------------------------
-	// Initialisation OpenGL
-	// ---------------------------------------------------------------------
-
+	// --- Initialisation OpenGL / OpenCL ----------------------------------
 	if (!this->renderOpenGL)
-	{
 		this->renderOpenGL = renderOpenGL;
-	}
 
 	if (!renderBitmapOpenGL)
-	{
 		renderBitmapOpenGL = std::make_unique<CRenderVideoOpenGL>(renderOpenGL);
-	}
-
-	// ---------------------------------------------------------------------
-	// OpenCL
-	// ---------------------------------------------------------------------
 
 	const bool useOpenCL = IsSupportOpenCL();
 
 	if (useOpenCL && !openclEffectYUV)
-	{
 		openclEffectYUV = std::make_unique<COpenCLEffectVideo>(renderOpenGL->GetOpenCLContext());
-	}
 
-	// ---------------------------------------------------------------------
-	// Paramètres
-	// ---------------------------------------------------------------------
-
+	// --- Paramètres ------------------------------------------------------
 	isInit = true;
 	inverted = true;
 
 	CRegardsConfigParam* regardsParam = CParamInit::getInstance();
-
 	if (regardsParam)
-	{
-		videoEffectParameter.interpolation =
-			regardsParam->GetInterpolationType();
-	}
+		videoEffectParameter.interpolation = regardsParam->GetInterpolationType();
 
-	// ---------------------------------------------------------------------
-	// Taille du canvas
-	// ---------------------------------------------------------------------
-
-#ifndef WIN32
-	const double scaleFactor = parentRender
-		? parentRender->GetContentScaleFactor()
-		: 1.0;
-#else
-	constexpr double scaleFactor = 1.0;
-#endif
-
+	// --- Taille du canvas ------------------------------------------------
 	if (!parentRender)
 		return;
 
+	const double scaleFactor = GetScaleFactor();
 	const wxSize clientSize = parentRender->GetSize();
-
-	const int width =
-		static_cast<int>(clientSize.GetWidth() * scaleFactor);
-
-	const int height =
-		static_cast<int>(clientSize.GetHeight() * scaleFactor);
+	const int width = static_cast<int>(clientSize.GetWidth() * scaleFactor);
+	const int height = static_cast<int>(clientSize.GetHeight() * scaleFactor);
 
 	if (width <= 0 || height <= 0)
 		return;
@@ -1350,10 +1340,7 @@ void CVideoControlSoft::OnPaint3D(wxGLCanvas* canvas, CRenderOpenGL* renderOpenG
 	if (quitWindow)
 		return;
 
-	// ---------------------------------------------------------------------
-	// Frame counter / FPS
-	// ---------------------------------------------------------------------
-
+	// --- Compteur de frames / FPS ---------------------------------------
 	++nbFrame;
 
 	if (videoRenderStart && initStart)
@@ -1362,24 +1349,14 @@ void CVideoControlSoft::OnPaint3D(wxGLCanvas* canvas, CRenderOpenGL* renderOpenG
 			fpsTimer->Start(1000);
 	}
 
-	// ---------------------------------------------------------------------
-	// Position vidéo
-	// ---------------------------------------------------------------------
-
+	// --- Position vidéo --------------------------------------------------
 	int widthOutput = 0;
 	int heightOutput = 0;
-
 	wxRect rc;
 	CalculPositionVideo(widthOutput, heightOutput, rc);
 
-	// ---------------------------------------------------------------------
-	// Préparation du framebuffer
-	// ---------------------------------------------------------------------
-
-	bool hasChanged = renderOpenGL->CreateScreenRender(
-		width,
-		height,
-		CRgbaquad(0, 0, 0, 0));
+	// --- Framebuffer -----------------------------------------------------
+	const bool hasChanged = renderOpenGL->CreateScreenRender(width, height, CRgbaquad(0, 0, 0, 0));
 
 	if (hasChanged && !reinititTexture)
 	{
@@ -1387,305 +1364,210 @@ void CVideoControlSoft::OnPaint3D(wxGLCanvas* canvas, CRenderOpenGL* renderOpenG
 		renderBitmapOpenGL->Cleanup();
 	}
 
-	// ---------------------------------------------------------------------
-	// Rendu de la vidéo
-	// ---------------------------------------------------------------------
-
+	// --- Rendu de la vidéo ----------------------------------------------
 	if (videoRenderStart && pictureFrame)
 	{
 #ifdef _DEBUG
-		const auto effectStart =
-			std::chrono::high_resolution_clock::now();
+		const auto effectStart = std::chrono::high_resolution_clock::now();
 #endif
-
-		// -------------------------------------------------------------
-		// Effets vidéo
-		// -------------------------------------------------------------
-
-		const bool hasAVFrame =	pictureFrame->dst != nullptr;
-
+		const bool hasAVFrame = pictureFrame->dst != nullptr;
 		const bool applyEffects = ApplyVideoEffect();
 
-		/*
-		const bool useOpenCLEffect =
-			useOpenCL &&
-			openclEffectYUV &&
-			openclEffectYUV->IsOk();
-		*/
-		// -------------------------------------------------------------
-		// Conversion YUV / OpenCL
-		// -------------------------------------------------------------
-
-		if (useOpenCL && openclEffectYUV)
-		{
-			if (hasAVFrame)
-			{
-				int colorSpaceId = 0;
-
-				if (colorSpace == "BT.601")
-					colorSpaceId = 1;
-				else if (colorSpace == "BT.709")
-					colorSpaceId = 2;
-				else if (colorSpace == "BT.2020")
-					colorSpaceId = 3;
-
-				const int isLimited =
-					(colorRange == "Limited") ? 1 : 0;
-
-				openclEffectYUV->SetAVFrame(
-					&videoEffectParameter,
-					pictureFrame->dst,
-					colorSpaceId,
-					isLimited,
-					true);
-			}
-			else if (applyEffects)
-			{
-				Regards::Picture::CPictureArray mat(
-					pictureFrame->matFrame);
-
-				openclEffectYUV->SetMatrix(mat);
-			}
-		}
-
+		ConvertFrameForOpenCL(useOpenCL, hasAVFrame, applyEffects);
 #ifdef _DEBUG
-		DebugRenderTime(
-			effectStart,
-			"videoRenderStart part 1");
+		DebugRenderTime(effectStart, "videoRenderStart part 1");
 #endif
 
-		// -------------------------------------------------------------
-		// Texture vidéo
-		// -------------------------------------------------------------
-
-		if (applyEffects || hasAVFrame)
-		{
-			const bool openclInterop =
-				regardsParam &&
-				regardsParam->GetIsOpenCLOpenGLInteropSupport();
-
-			bool deleteTexture = false;
-
-			if (openclInterop)
-			{
-				const bool textureParametersChanged =
-					applyStabilization !=
-					videoEffectParameter.stabilizeVideo ||
-					autoconstrast !=
-					videoEffectParameter.autoConstrast ||
-					filmEnhance !=
-					videoEffectParameter.filmEnhance ||
-					filmcolorisation !=
-					videoEffectParameter.filmcolorisation;
-
-				if (textureParametersChanged)
-				{
-					autoconstrast =
-						videoEffectParameter.autoConstrast;
-
-					applyStabilization =
-						videoEffectParameter.stabilizeVideo;
-
-					filmEnhance =
-						videoEffectParameter.filmEnhance;
-
-					filmcolorisation =
-						videoEffectParameter.filmcolorisation;
-
-					deleteTexture = true;
-				}
-			}
-
-			if (useOpenCL && openclEffectYUV && openclEffectYUV->IsOk())
-				RenderToTexture();
-			else
-				RenderFFmpegToTexture();
-
-
-			if (reinititTexture && !deleteTexture)
-				deleteTexture = true;
-
-			renderBitmapOpenGL->SetVideoTexture(
-				pictureArray,
-				deleteTexture);
-		}
-		else
-		{
-			pictureArray.SetArray(pictureFrame->matFrame);
-
-			renderBitmapOpenGL->SetVideoTexture(
-				pictureArray, reinititTexture);
-		}
-
+		UploadVideoTexture(useOpenCL, hasAVFrame, applyEffects, regardsParam);
 #ifdef _DEBUG
-		DebugRenderTime(
-			effectStart,
-			"videoRenderStart part 2");
+		DebugRenderTime(effectStart, "videoRenderStart part 2");
 #endif
 
-		// -------------------------------------------------------------
-		// Buffer CPU utilisé pour le rendu OpenGL
-		// -------------------------------------------------------------
-
-		const int renderWidth =
-			renderOpenGL->GetWidth();
-
-		const int renderHeight =
-			renderOpenGL->GetHeight();
-
-		if (renderWidth > 0 && renderHeight > 0)
-		{
-			if (render.empty() ||
-				render.rows != renderHeight ||
-				render.cols != renderWidth ||
-				render.type() != CV_8UC4 || reinititTexture)
-			{
-				render.create(
-					renderHeight,
-					renderWidth,
-					CV_8UC4);
-
-				render.setTo(cv::Scalar::all(0));
-				pictureArray.SetArray(render);
-				renderOpenGL->SetData(pictureArray, true);
-			}
-
-			
-
-
-			// ---------------------------------------------------------
-			// Rendu de la texture vidéo
-			// ---------------------------------------------------------
-
-
-
-			renderBitmapOpenGL->Render(
-				&videoEffectParameter,
-				floatRect,
-				videoPosition / 100,
-				widthOutput,
-				heightOutput,
-				flipH,
-				flipV,
-				angle,
-				rc,
-				inverted);
-
-			// ---------------------------------------------------------
-			// FPS
-			// ---------------------------------------------------------
-
-			if (videoEffectParameter.showFPS)
-			{
-				renderOpenGL->Print(
-					0,
-					1,
-					scaleFactor,
-					CConvertUtility::ConvertToStdString(
-						msgFrame).c_str());
-			}
-
-			reinititTexture = false;
-		}
-
+		DrawVideoFrame(renderOpenGL, scaleFactor, widthOutput, heightOutput, rc);
 #ifdef _DEBUG
-		DebugRenderTime(
-			effectStart,
-			"videoRenderStart part 3");
+		DebugRenderTime(effectStart, "videoRenderStart part 3");
 #endif
 
-		// -------------------------------------------------------------
-		// Sous-titres
-		// -------------------------------------------------------------
-
-		if (videoEffectParameter.enableSubtitle)
-		{
-			if (subtilteUpdate)
-			{
-				if (typeSubtitle == 0)
-				{
-					if (!pictureSubtitle.empty())
-					{
-						renderBitmapOpenGL->SetSubtitle(
-							pictureSubtitle);
-
-						subtilteUpdate = false;
-
-						renderBitmapOpenGL->ShowSubtitle();
-					}
-				}
-				else if (typeSubtitle == 1)
-				{
-#ifndef WIN32
-					const double subtitleScale =
-						scaleFactor *
-						static_cast<double>(
-							videoEffectParameter.subtitleSize);
-#else
-					const double subtitleScale =
-						static_cast<double>(
-							videoEffectParameter.subtitleSize);
-#endif
-
-					renderOpenGL->PrintSubtitle(
-						renderOpenGL->GetWidth() / 2,
-						renderOpenGL->GetHeight() / 4,
-						subtitleScale,
-						videoEffectParameter.subtitleColor,
-						subtitleText);
-				}
-			}
-			else
-			{
-				subtilteUpdate = false;
-			}
-		}
+		DrawSubtitles(renderOpenGL, scaleFactor);
 	}
-
-	// ---------------------------------------------------------------------
-	// Swap buffers
-	// ---------------------------------------------------------------------
 
 	canvas->SwapBuffers();
 
-	// ---------------------------------------------------------------------
-	// Démarrage du timer
-	// ---------------------------------------------------------------------
-
-	if (!videoStartRender)
-	{
-		if (application_context.firstElementToShow)
-		{
-			playStartTimer->Start(1000, true);
-		}
-		else
-		{
-			playStartTimer->Start(100, true);
-		}
-	}
-
+	// --- Démarrage différé de la lecture --------------------------------
+	ScheduleVideoStart();
 	videoStartRender = true;
 
-	// ---------------------------------------------------------------------
-	// Erreur de décodage
-	// ---------------------------------------------------------------------
-
+	// --- Erreur de décodage ---------------------------------------------
 	if (errorDecoding)
 		ErrorDecodingFrame();
 
 	isAvailable = true;
 
 #ifdef _DEBUG
-	DebugRenderTime(
-		renderStart,
-		"CVideoControlSoft::OnPaint3D");
+	DebugRenderTime(renderStart, "CVideoControlSoft::OnPaint3D");
 #endif
+}
 
+// Étape 1 : envoi de la frame (YUV AVFrame ou Mat) au contexte OpenCL
+void CVideoControlSoft::ConvertFrameForOpenCL(bool useOpenCL, bool hasAVFrame, bool applyEffects)
+{
+	if (!useOpenCL || !openclEffectYUV)
+		return;
+
+	if (hasAVFrame)
+	{
+		int colorSpaceId = 0;
+
+		if (colorSpace == "BT.601")
+			colorSpaceId = 1;
+		else if (colorSpace == "BT.709")
+			colorSpaceId = 2;
+		else if (colorSpace == "BT.2020")
+			colorSpaceId = 3;
+
+		const int isLimited = (colorRange == "Limited") ? 1 : 0;
+
+		openclEffectYUV->SetAVFrame(&videoEffectParameter, pictureFrame->dst, colorSpaceId, isLimited, true);
+	}
+	else if (applyEffects)
+	{
+		Regards::Picture::CPictureArray mat(pictureFrame->matFrame);
+		openclEffectYUV->SetMatrix(mat);
+	}
+}
+
+// Étape 2 : application des effets et envoi de la texture vidéo
+void CVideoControlSoft::UploadVideoTexture(bool useOpenCL, bool hasAVFrame, bool applyEffects, CRegardsConfigParam* regardsParam)
+{
+	if (applyEffects || hasAVFrame)
+	{
+		const bool openclInterop = regardsParam && regardsParam->GetIsOpenCLOpenGLInteropSupport();
+
+		bool deleteTexture = false;
+
+		if (openclInterop)
+		{
+			const bool textureParametersChanged =
+				applyStabilization != videoEffectParameter.stabilizeVideo ||
+				autoconstrast != videoEffectParameter.autoConstrast ||
+				filmEnhance != videoEffectParameter.filmEnhance ||
+				filmcolorisation != videoEffectParameter.filmcolorisation;
+
+			if (textureParametersChanged)
+			{
+				autoconstrast = videoEffectParameter.autoConstrast;
+				applyStabilization = videoEffectParameter.stabilizeVideo;
+				filmEnhance = videoEffectParameter.filmEnhance;
+				filmcolorisation = videoEffectParameter.filmcolorisation;
+				deleteTexture = true;
+			}
+		}
+
+		if (useOpenCL && openclEffectYUV && openclEffectYUV->IsOk())
+			RenderToTexture();
+		else
+			RenderFFmpegToTexture();
+
+		if (reinititTexture && !deleteTexture)
+			deleteTexture = true;
+
+		renderBitmapOpenGL->SetVideoTexture(pictureArray, deleteTexture);
+	}
+	else
+	{
+		pictureArray.SetArray(pictureFrame->matFrame);
+		renderBitmapOpenGL->SetVideoTexture(pictureArray, reinititTexture);
+	}
+}
+
+// Étape 3 : dessin de la texture vidéo et du compteur FPS
+void CVideoControlSoft::DrawVideoFrame(CRenderOpenGL* renderOpenGL, double scaleFactor, int widthOutput, int heightOutput, wxRect& rc)
+{
+	const int renderWidth = renderOpenGL->GetWidth();
+	const int renderHeight = renderOpenGL->GetHeight();
+
+	if (renderWidth <= 0 || renderHeight <= 0)
+		return;
+
+	if (render.empty() ||
+		render.rows != renderHeight ||
+		render.cols != renderWidth ||
+		render.type() != CV_8UC4 || reinititTexture)
+	{
+		render.create(renderHeight, renderWidth, CV_8UC4);
+		render.setTo(cv::Scalar::all(0));
+		pictureArray.SetArray(render);
+		renderOpenGL->SetData(pictureArray, true);
+	}
+
+	renderBitmapOpenGL->Render(
+		&videoEffectParameter,
+		floatRect,
+		videoPosition / 100,
+		widthOutput,
+		heightOutput,
+		flipH,
+		flipV,
+		angle,
+		rc,
+		inverted);
+
+	if (videoEffectParameter.showFPS)
+	{
+		renderOpenGL->Print(0, 1, scaleFactor, CConvertUtility::ConvertToStdString(msgFrame).c_str());
+	}
+
+	reinititTexture = false;
+}
+
+// Étape 4 : sous-titres (image ou texte ASS)
+void CVideoControlSoft::DrawSubtitles(CRenderOpenGL* renderOpenGL, double scaleFactor)
+{
+	if (!videoEffectParameter.enableSubtitle)
+	{
+		subtilteUpdate = false;
+		return;
+	}
+
+	if (!subtilteUpdate)
+		return;
+
+	if (typeSubtitle == 0)
+	{
+		if (!pictureSubtitle.empty())
+		{
+			renderBitmapOpenGL->SetSubtitle(pictureSubtitle);
+			subtilteUpdate = false;
+			renderBitmapOpenGL->ShowSubtitle();
+		}
+	}
+	else if (typeSubtitle == 1)
+	{
+		// scaleFactor vaut 1.0 sous Windows : formule identique sur toutes les plateformes.
+		const double subtitleScale = scaleFactor * static_cast<double>(videoEffectParameter.subtitleSize);
+
+		renderOpenGL->PrintSubtitle(
+			renderOpenGL->GetWidth() / 2,
+			renderOpenGL->GetHeight() / 4,
+			subtitleScale,
+			videoEffectParameter.subtitleColor,
+			subtitleText);
+	}
+}
+
+// Démarre le timer de lecture au premier rendu
+void CVideoControlSoft::ScheduleVideoStart()
+{
+	if (videoStartRender || !playStartTimer)
+		return;
+
+	playStartTimer->Start(application_context.firstElementToShow ? 1000 : 100, true);
 }
 
 int CVideoControlSoft::ChangeSubtitleStream(int newStreamSubtitle)
 {
-	ffmfc->Change_subtitle_stream(newStreamSubtitle);
+	if (ffmfc)
+		ffmfc->Change_subtitle_stream(newStreamSubtitle);
 	//SetVideoPosition(videoPosition / 1000);
 	wxCommandEvent evt(wxEVENT_SETPOSITION);
 	evt.SetExtraLong(videoPosition / 1000);
@@ -1696,7 +1578,8 @@ int CVideoControlSoft::ChangeSubtitleStream(int newStreamSubtitle)
 
 int CVideoControlSoft::ChangeAudioStream(int newStreamAudio)
 {
-	ffmfc->Change_audio_stream(newStreamAudio);
+	if (ffmfc)
+		ffmfc->Change_audio_stream(newStreamAudio);
 	//SetVideoPosition(videoPosition / 1000);
 	wxCommandEvent evt(wxEVENT_SETPOSITION);
 	evt.SetExtraLong(videoPosition / 1000);
@@ -1718,22 +1601,15 @@ void CVideoControlSoft::OnPlay()
 {
 	if (videoStart)
 	{
-		bool _videoEnd = videoEnd;
-		if (!_videoEnd)
-			if (stopVideo)
-				_videoEnd = true;
+		const bool ended = videoEnd || stopVideo;
 
-		if (pause && !_videoEnd)
+		if (pause && !ended)
 		{
-			ffmfc->Pause();
-			wxWindow* window = wxWindow::FindWindowById(PREVIEWVIEWERID);
-			if (window != nullptr)
-			{
-				wxCommandEvent evt(wxEVENT_HIDESAVEBUTTON);
-				window->GetEventHandler()->AddPendingEvent(evt);
-			}
+			if (ffmfc)
+				ffmfc->Pause();
+			NotifyPreviewWindow(wxEVENT_HIDESAVEBUTTON);
 		}
-		else if (videoEnd || stopVideo)
+		else if (ended)
 		{
 			PlayMovie(filename, true);
 		}
@@ -1757,26 +1633,16 @@ void CVideoControlSoft::OnStop(wxString photoName)
 
 void CVideoControlSoft::QuitMovie()
 {
-	if (playStartTimer->IsRunning())
+	if (playStartTimer && playStartTimer->IsRunning())
 		playStartTimer->Stop();
 
 	exit = true;
 	stopVideo = true;
-	if (videoStart)
-	{
-		if (!videoEnd)
-		{
-			ffmfc->Quit();
-		}
-	}
 
+	if (videoStart && !videoEnd && ffmfc)
+		ffmfc->Quit();
 
-	wxWindow* window = wxWindow::FindWindowById(PREVIEWVIEWERID);
-	if (window != nullptr)
-	{
-		wxCommandEvent evt(wxEVENT_HIDESAVEBUTTON);
-		window->GetEventHandler()->AddPendingEvent(evt);
-	}
+	NotifyPreviewWindow(wxEVENT_HIDESAVEBUTTON);
 }
 
 
@@ -1851,12 +1717,7 @@ int CVideoControlSoft::GetBitmapHeight()
 
 int CVideoControlSoft::GetSrcBitmapWidth()
 {
-	const float ratio = GetMovieRatio();
-
-	const float width =
-		ratio != 1.0f
-		? static_cast<float>(heightVideo) * ratio
-		: static_cast<float>(widthVideo);
+	const float width = GetAdjustedSrcWidth();
 
 	return (angle == 90 || angle == 270)
 		? static_cast<int>(heightVideo)
@@ -1865,11 +1726,7 @@ int CVideoControlSoft::GetSrcBitmapWidth()
 
 int CVideoControlSoft::GetSrcBitmapHeight()
 {
-	const float ratio = GetMovieRatio();
-
-	const float width = (ratio != 1.0f)
-		? static_cast<float>(heightVideo) * ratio
-		: static_cast<float>(widthVideo);
+	const float width = GetAdjustedSrcWidth();
 
 	return (angle == 90 || angle == 270)
 		? static_cast<int>(width)
@@ -1952,20 +1809,16 @@ void CVideoControlSoft::CalculCenterPicture()
 
 void CVideoControlSoft::OnPause()
 {
-	if (videoStart)
+	if (!videoStart)
+		return;
+
+	if (!pause)
 	{
-		if (!pause)
-		{
+		if (ffmfc)
 			ffmfc->Pause();
-			wxWindow* window = wxWindow::FindWindowById(PREVIEWVIEWERID);
-			if (window != nullptr)
-			{
-				wxCommandEvent evt(wxEVENT_SHOWSAVEBUTTON);
-				window->GetEventHandler()->AddPendingEvent(evt);
-			}
-		}
-		pause = true;
+		NotifyPreviewWindow(wxEVENT_SHOWSAVEBUTTON);
 	}
+	pause = true;
 }
 
 void CVideoControlSoft::OnVideoDuration(wxCommandEvent& event)
@@ -2016,13 +1869,14 @@ void CVideoControlSoft::SetCurrentclock(wxString message)
 
 void CVideoControlSoft::SetVolume(const int& pos)
 {
-	ffmfc->SetVolume(pos);
+	if (ffmfc)
+		ffmfc->SetVolume(pos);
 	SetSoundVolume(pos);
 }
 
 int CVideoControlSoft::GetVolume()
 {
-	return ffmfc->GetVolume();
+	return ffmfc ? ffmfc->GetVolume() : 0;
 }
 
 void CVideoControlSoft::OnRButtonDown(wxMouseEvent& event)
@@ -2064,7 +1918,7 @@ void CVideoControlSoft::Resize()
 	{
 		updateContext = true;
 
-		if (videoStart)
+		if (videoStart && ffmfc)
 			ffmfc->VideoDisplaySize(parentRender->GetSize().GetWidth(), parentRender->GetSize().GetHeight());
 
 		if (shrinkVideo)
@@ -2153,11 +2007,7 @@ void CVideoControlSoft::CalculRectPictureInterpolation(wxRect& rc, int& widthInt
                                                        int& heightInterpolationSize, int& left, int& top,
                                                        const bool& invertY, const bool& invertX)
 {
-#ifndef WIN32
-	double scale_factor = parentRender->GetContentScaleFactor();
-#else
-	double scale_factor = 1.0f;
-#endif
+	const double scale_factor = GetScaleFactor();
 
 	int widthOutput = static_cast<int>(GetBitmapWidth()) * scale_factor;
 	int heightOutput = static_cast<int>(GetBitmapHeight()) * scale_factor;
@@ -2216,11 +2066,7 @@ void CVideoControlSoft::CalculRectPictureInterpolation(wxRect& rc, int& widthInt
 void CVideoControlSoft::CalculPositionVideo(int& widthOutput, int& heightOutput, wxRect& rc)
 {
 
-#ifndef WIN32
-	double scale_factor = parentRender->GetContentScaleFactor();
-#else
-	double scale_factor = 1.0f;
-#endif
+	const double scale_factor = GetScaleFactor();
 
 	widthOutput = static_cast<int>(GetBitmapWidth());
 	heightOutput = static_cast<int>(GetBitmapHeight());
@@ -2250,46 +2096,42 @@ void CVideoControlSoft::RenderToTexture()
 	if (openclEffectYUV == nullptr)
 		return;
 
-    if (videoEffectParameter.stabilizeVideo)
-    {
-        if (openCVStabilization == nullptr)
-            openCVStabilization = std::make_unique<Regards::OpenCV::COpenCVStabilization>(videoEffectParameter.stabilizeImageBuffere, openclEffectYUV->GetType());
+	if (videoEffectParameter.stabilizeVideo)
+	{
+		if (openCVStabilization == nullptr)
+			openCVStabilization = std::make_unique<Regards::OpenCV::COpenCVStabilization>(videoEffectParameter.stabilizeImageBuffere, openclEffectYUV->GetType());
 
 		openCVStabilization->SetNbFrameBuffer(videoEffectParameter.stabilizeImageBuffere);
 		openclEffectYUV->ApplyStabilization(&videoEffectParameter, openCVStabilization.get());
-    }
+	}
 
-	if(videoEffectParameter.interpolationQuality == 1)
+	if (videoEffectParameter.interpolationQuality == 1)
 	{
 		int filterInterpolation = 0;
 		int widthOutput = 0;
 		int heightOutput = 0;
 		wxRect rc(0, 0, 0, 0);
-		CalculPositionVideo(widthOutput, heightOutput, rc);
+		GetInterpolationParameters(filterInterpolation, widthOutput, heightOutput, rc);
 
-		CRegardsConfigParam* regardsParam = CParamInit::getInstance();
-
-		if (regardsParam != nullptr)
-			filterInterpolation = regardsParam->GetInterpolationType();
-
+		// NOTE : (int)GetZoomRatio() * 100 conservé tel quel. Le cast s'applique
+		// avant la multiplication : le résultat vaut 0 pour un zoom < 1.
 		openclEffectYUV->InterpolationZoomBicubic(widthOutput, heightOutput, rc, flipH, flipV, angle, filterInterpolation,
-					(int)GetZoomRatio() * 100, true);
+			(int)GetZoomRatio() * 100, true);
 	}
 
-	if ((videoEffectParameter.autoConstrast || videoEffectParameter.filmEnhance || videoEffectParameter.filmcolorisation) && videoEffectParameter.
-		effectEnable)
+	if ((videoEffectParameter.autoConstrast || videoEffectParameter.filmEnhance || videoEffectParameter.filmcolorisation) &&
+		videoEffectParameter.effectEnable)
 	{
 		openclEffectYUV->ApplyOpenCVEffect(&videoEffectParameter);
 	}
 
-		// === AJOUT DE SÉCURITÉ POUR LINUX ===
-	pictureArray.Release(); 
+	// Sécurité pour Linux
+	pictureArray.Release();
 
 	if (videoEffectParameter.interpolationQuality == 1)
 		pictureArray.SetArray(openclEffectYUV->GetUMat(false));
 	else
 		pictureArray.SetArray(openclEffectYUV->GetUMat());
-
 }
 
 bool CVideoControlSoft::ApplyOpenCVEffect(cv::Mat& image)
@@ -2378,13 +2220,9 @@ void CVideoControlSoft::RenderFFmpegToTexture()
 		int widthOutput = 0;
 		int heightOutput = 0;
 		wxRect rc(0, 0, 0, 0);
-		CalculPositionVideo(widthOutput, heightOutput, rc);
+		GetInterpolationParameters(filterInterpolation, widthOutput, heightOutput, rc);
 
-		CRegardsConfigParam* regardsParam = CParamInit::getInstance();
-
-		if (regardsParam != nullptr)
-			filterInterpolation = regardsParam->GetInterpolationType();
-
+		// NOTE : (int)GetZoomRatio() * 100 conservé tel quel (voir RenderToTexture).
 		cvImage = CFiltreEffetCPU::Interpolation(cvImage, widthOutput, heightOutput, rc, filterInterpolation,
 			flipH, flipV, angle, (int)GetZoomRatio() * 100);
 	}
@@ -2411,56 +2249,30 @@ void CVideoControlSoft::RenderFFmpegToTexture()
 
 void CVideoControlSoft::Rotate90()
 {
-	angle += 90;
-	angle = angle % 360;
-	CalculPositionPicture(centerX, centerY);
-	UpdateScrollBar();
-
-	CSqlPhotos sqlPhotos;
-	int exif = application_context.GetExifFromAngleAndFlip(angle, flipH ? 1 : 0, flipV ? 1 : 0);
-	sqlPhotos.UpdatePhotoExif(filename, exif);
+	RotateBy(90);
 }
 
 void CVideoControlSoft::Rotate270()
 {
-	angle += 270;
-	angle = angle % 360;
-	CalculPositionPicture(centerX, centerY);
-	UpdateScrollBar();
-
-	CSqlPhotos sqlPhotos;
-	int exif = application_context.GetExifFromAngleAndFlip(angle, flipH ? 1 : 0, flipV ? 1 : 0);
-	sqlPhotos.UpdatePhotoExif(filename, exif);
+	RotateBy(270);
 }
 
 void CVideoControlSoft::FlipVertical()
 {
 	flipV = !flipV;
 	if (pause)
-	{
-		
 		needToRefresh = true;
-		
-	}
 
-	CSqlPhotos sqlPhotos;
-	int exif = application_context.GetExifFromAngleAndFlip(angle, flipH ? 1 : 0, flipV ? 1 : 0);
-	sqlPhotos.UpdatePhotoExif(filename, exif);
+	PersistOrientation();
 }
 
 void CVideoControlSoft::FlipHorizontal()
 {
 	flipH = !flipH;
 	if (pause)
-	{
-		
 		needToRefresh = true;
-		
-	}
 
-	CSqlPhotos sqlPhotos;
-	int exif = application_context.GetExifFromAngleAndFlip(angle, flipH ? 1 : 0, flipV ? 1 : 0);
-	sqlPhotos.UpdatePhotoExif(filename, exif);
+	PersistOrientation();
 }
 
 bool CVideoControlSoft::IsCPUContext()
@@ -2505,6 +2317,8 @@ int CVideoControlSoft::IsSupportOpenCL()
 	return supportOpenCL;
 }
 
+// NOTE (refactorisation) : IsSupportCuda() et IsCPUContext() ne sont appelées nulle part
+// dans ce fichier ; conservées (méthodes déclarées dans le .h).
 int CVideoControlSoft::IsSupportCuda()
 {
 	int supportCuda = 0;

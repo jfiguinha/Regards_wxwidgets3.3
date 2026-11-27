@@ -76,6 +76,7 @@ public:
 
 private:
     bool IsReady() const noexcept;
+    void PostToParent(wxEventType eventType);
 
 private:
     std::unique_ptr<CFFmfcPimpl> _pimpl;

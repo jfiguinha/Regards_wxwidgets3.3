@@ -52,6 +52,18 @@ bool CFFmfc::IsReady() const noexcept
         _pimpl->exit_remark == 0;
 }
 
+void CFFmfc::PostToParent(wxEventType eventType)
+{
+    if (GetParent() == nullptr)
+        return;
+
+    wxCommandEvent evt(eventType);
+
+    wxPostEvent(
+        GetParent()->GetEventHandler(),
+        evt);
+}
+
 
 // ------------------------------------------------------------
 // Refresh
@@ -127,36 +139,24 @@ void CFFmfc::PositionSeekEvent(wxCommandEvent& event)
     if (!IsReady() || cur_stream == nullptr)
         return;
 
+    /*
+     * Valeurs autorisées : +/-10, +/-60, +/-600 secondes.
+     * Toute autre valeur retombe sur +10 (comportement historique).
+     */
     double incr = 10.0;
 
     switch (event.GetInt())
     {
     case -10:
-        incr = -10.0;
-        break;
-
     case 10:
-        incr = 10.0;
-        break;
-
     case -60:
-        incr = -60.0;
-        break;
-
     case 60:
-        incr = 60.0;
-        break;
-
     case -600:
-        incr = -600.0;
-        break;
-
     case 600:
-        incr = 600.0;
+        incr = static_cast<double>(event.GetInt());
         break;
 
     default:
-        incr = 10.0;
         break;
     }
 
@@ -362,27 +362,13 @@ void CFFmfc::ExitEvent(wxCommandEvent&)
 
 void CFFmfc::QuitEvent(wxCommandEvent&)
 {
-    if (GetParent() == nullptr)
-        return;
-
-    wxCommandEvent evt(wxEVENT_ENDVIDEOTHREAD);
-
-    wxPostEvent(
-        GetParent()->GetEventHandler(),
-        evt);
+    PostToParent(wxEVENT_ENDVIDEOTHREAD);
 }
 
 
 void CFFmfc::StopEvent(wxCommandEvent&)
 {
-    if (GetParent() == nullptr)
-        return;
-
-    wxCommandEvent evt(wxEVENT_STOPVIDEO);
-
-    wxPostEvent(
-        GetParent()->GetEventHandler(),
-        evt);
+    PostToParent(wxEVENT_STOPVIDEO);
 }
 
 
